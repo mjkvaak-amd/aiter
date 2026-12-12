@@ -37,7 +37,8 @@ A section with no axes, like reduce above, is just a config.
 
 Tile size and number of splits (segments) are derived from the following parameters:
 TILE_SIZE_MIN/MAX, and MIN_SEGMENTS/MAX_SEGMENTS/SEGMENTS_PER_CU, plus MFMA_DIM
-and the SPLIT_MIN_* floors; see compute_segment_params.
+and the SPLIT_MIN_* floors, or the SPLIT_COST_TILES cost model; see
+compute_segment_params.
 """
 
 import copy
@@ -206,6 +207,29 @@ def compute_tile_params(config: dict, block_size: int) -> dict:
     return config
 
 
+def _cheapest_split(params, prgms, budget, tiles, cost_tiles, one_pass_fill, lo, limit):
+    """The power-of-2 segment count with the least modeled time: waves of
+    budget programs, each as long as one segment's KV tiles plus cost_tiles of
+    fixed cost. A single sequence filling one_pass_fill of the budget runs
+    unsplit.
+    """
+    if params.num_seqs == 1:
+        if prgms >= one_pass_fill * budget:
+            return 1
+        # the grid's extra query block per sequence is mostly empty
+        prgms = max(1, prgms - params.num_kv_heads)
+    best, best_cost = 1, None
+    segments = 1
+    while segments <= limit:
+        if segments >= lo:
+            waves = triton.cdiv(prgms * segments, budget)
+            cost = waves * (tiles / segments + cost_tiles)
+            if best_cost is None or cost < best_cost:
+                best, best_cost = segments, cost
+        segments *= 2
+    return best
+
+
 def compute_segment_params(config: dict, params) -> dict:
     """Derive NUM_SEGMENTS: how many ways to split the KV range for one query.
 
@@ -227,6 +251,9 @@ def compute_segment_params(config: dict, params) -> dict:
     min_fill = config.pop("SPLIT_MIN_FILL", 0)
     fit_budget = config.pop("SPLIT_FIT_BUDGET", False)
     seqs_per_tile = config.pop("SPLIT_SEQS_PER_TILE", 0)
+    cost_tiles = config.pop("SPLIT_COST_TILES", 0)
+    cost_min_tiles = config.pop("SPLIT_COST_MIN_TILES", 0)
+    one_pass_fill = config.pop("SPLIT_ONE_PASS_FILL", 0)
 
     # tokens one segment must cover, so the split never outruns the context
     tile = triton.next_power_of_2(params.block_size)
@@ -237,6 +264,8 @@ def compute_segment_params(config: dict, params) -> dict:
     if params.sliding_window > 0:
         kv_len = min(kv_len, params.sliding_window + params.max_seqlen_q - 1)
     limit = triton.cdiv(kv_len, tile)
+    # on short contexts fixed launch costs outweigh the modeled waves
+    by_cost = cost_tiles and limit >= cost_min_tiles
     too_many_seqs = seqs_per_tile and params.num_seqs > seqs_per_tile * limit
     if cap is not None:
         limit = min(cap, limit)
@@ -255,7 +284,13 @@ def compute_segment_params(config: dict, params) -> dict:
     # share rounds up, so a grid one program short of the budget still claims
     # 2; min_fill floors the unrounded budget / prgms ratio instead
     too_full = budget < min_fill * prgms
-    if limit <= min_tiles or share < min_share or too_full or too_many_seqs:
+    if limit <= min_tiles or too_many_seqs:
+        segments = 1
+    elif by_cost:
+        segments = _cheapest_split(
+            params, prgms, budget, kv_len / tile, cost_tiles, one_pass_fill, lo, limit
+        )
+    elif share < min_share or too_full:
         segments = 1
     else:
         claim = max(min(lo, limit), min(limit, max(1, share)))
