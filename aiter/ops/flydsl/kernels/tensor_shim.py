@@ -5,9 +5,9 @@ import os
 import sys
 import threading
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from functools import lru_cache
+from functools import cache, lru_cache
 from itertools import product
 
 import flydsl.compiler as flyc
@@ -194,6 +194,13 @@ def buf_scalar_load(t, index, cache_modifier=0):
     )
 
 
+def sload_i32(mem, index):
+    """The 32-bit word at dword *index* of a kernel tensor of any dtype, as an
+    Int32, through the scalar unit (``buf_scalar_load``); callers bitcast it.
+    *index* must be wave-uniform."""
+    return fx.Int32(buf_scalar_load(ptr_buf_tensor(mem, fx.Int32), index))
+
+
 # GTensor takes MLIR scalar types (``T.f32``); the buffer views take fx classes.
 _FX_ELEM = {
     "i8": fx.Int8,
@@ -327,6 +334,27 @@ def current_raw_stream(device=None) -> int:
     return _get_current_raw_stream(index)
 
 
+@cache
+def _device_arch(index: int) -> str:
+    from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
+
+    return get_gfx_runtime_for_device(torch.device("cuda", index))
+
+
+def device_arch(device: torch.device) -> str:
+    """Runtime arch of ``device``, cached per device index (one property query each)."""
+    index = device.index
+    return _device_arch(torch.cuda.current_device() if index is None else index)
+
+
+def on_device(device: torch.device):
+    """``torch.cuda.device(device)``, or a no-op when it is already current."""
+    index = device.index
+    if index is None or index == torch.cuda.current_device():
+        return nullcontext()
+    return torch.cuda.device(device)
+
+
 def current_stream_arg(device=None):
     """The current stream on ``device`` as a FlyDSL launch argument."""
     return fx.Stream(current_raw_stream(device))
@@ -341,6 +369,16 @@ def ptr_arg(t: torch.Tensor, dtype=None):
     if type_name == "FakeTensor" or "fake_tensor" in module_name:
         return flyc.from_c_void_p(dtype, 0)
     return flyc.from_c_void_p(dtype, t.data_ptr())
+
+
+def span_bytes(t: torch.Tensor, dims=None) -> int:
+    """Bytes from element 0 to the end of the last element reached along ``dims``
+    (every dim when None)."""
+    if t.numel() == 0:
+        return 0
+    if dims is None:
+        dims = range(t.dim())
+    return (sum((t.shape[d] - 1) * t.stride(d) for d in dims) + 1) * t.element_size()
 
 
 def _pop_leaked_contexts():
